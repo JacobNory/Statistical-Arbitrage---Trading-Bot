@@ -1,0 +1,853 @@
+import asyncio
+import os
+import time
+import math
+import signal
+from datetime import datetime, timezone, timedelta, date, time as dtime
+
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+import requests
+
+from alpaca_trade_api.rest import REST, TimeFrame, TimeFrameUnit
+try:
+    from alpaca_trade_api.rest import APIError
+except Exception:
+    class APIError(Exception):
+        ...
+
+# ───────────────────────── tz helper ──────────────────────────
+try:
+    from zoneinfo import ZoneInfo
+    _ET = ZoneInfo("America/New_York")
+    def tz_now(): return datetime.now(_ET)
+except ImportError:
+    import pytz
+    _ET = pytz.timezone("America/New_York")
+    def tz_now(): return datetime.now(_ET)
+
+# ───────────────────────── Slack & Excel setup ─────────────────────────
+SLACK_WEBHOOK_URL    = os.getenv("SLACK_WEBHOOK_URL")
+SLACK_BOT_TOKEN      = os.getenv("SLACK_BOT_TOKEN")
+SLACK_UPLOAD_CHANNEL = os.getenv("SLACK_UPLOAD_CHANNEL")
+
+# Prefer the official Slack SDK (files_upload_v2). Fall back to message only if missing.
+try:
+    from slack_sdk import WebClient
+    _slack_client = WebClient(token=SLACK_BOT_TOKEN) if SLACK_BOT_TOKEN else None
+except Exception:
+    _slack_client = None
+
+def notify(msg: str):
+    # 1) Prefer webhook if present
+    if SLACK_WEBHOOK_URL:
+        try:
+            requests.post(SLACK_WEBHOOK_URL, json={"text": msg}, timeout=5)
+            return
+        except Exception as e:
+            print(f"[notify] webhook error: {e}", flush=True)
+    # 2) Fallback to bot chat.postMessage if configured
+    if SLACK_BOT_TOKEN and SLACK_UPLOAD_CHANNEL:
+        try:
+            resp = requests.post(
+                "https://slack.com/api/chat.postMessage",
+                headers={"Authorization": f"Bearer {SLACK_BOT_TOKEN}"},
+                json={"channel": SLACK_UPLOAD_CHANNEL, "text": msg},
+                timeout=5
+            )
+            data = resp.json()
+            if not data.get("ok"):
+                print(f"[notify] chat.postMessage error: {data}", flush=True)
+        except Exception as e:
+            print(f"[notify] bot error: {e}", flush=True)
+        return
+    # 3) Last fallback
+    print(msg, flush=True)
+
+ALERT_GAP_SEC = 300
+_last_alert   = 0.0
+def alert(msg: str):
+    global _last_alert
+    if time.time() - _last_alert >= ALERT_GAP_SEC:
+        notify(msg)
+        _last_alert = time.time()
+
+def upload_report_to_slack(path: str):
+    """
+    Upload file to Slack using files_upload_v2 if slack_sdk is available.
+    Otherwise, post a text message with the filename.
+    """
+    if not os.path.exists(path):
+        return
+    # Preferred: use SDK
+    if _slack_client and SLACK_UPLOAD_CHANNEL:
+        try:
+            with open(path, "rb") as fp:
+                _slack_client.files_upload_v2(
+                    channel=SLACK_UPLOAD_CHANNEL,
+                    file=fp,
+                    filename=os.path.basename(path),
+                    title=f"Daily Trades Report · {tz_now().date().isoformat()}"
+                )
+            return
+        except Exception as e:
+            print("Slack file upload error:", e, flush=True)
+    # Fallback: just send a message telling where the file is
+    notify(f"📎 Daily report saved at: {path}")
+
+# ───────────────────────── Excel engine detection ─────────────────────────
+try:
+    import xlsxwriter  # noqa: F401
+    _XLSX_ENGINE = "xlsxwriter"
+except Exception:
+    try:
+        import openpyxl  # noqa: F401
+        _XLSX_ENGINE = "openpyxl"
+    except Exception:
+        _XLSX_ENGINE = None  # fallback to CSV
+
+# ============================================================
+# CONFIG
+# ============================================================
+API_KEY    = os.getenv("APCA_API_KEY_ID")
+API_SECRET = os.getenv("APCA_API_SECRET_KEY")
+BASE_URL   = os.getenv("APCA_API_BASE_URL", "https://paper-api.alpaca.markets")
+DATA_FEED  = os.getenv("ALPACA_FEED", "iex")  # paper/free feed
+
+# ---- Pairs & settings ------------------------------------------------------
+INDEX_PAIRS  = [('SPY','QQQ'), ('VTI','SPY')]
+STOCK_PAIRS  = [('AAPL','MSFT'), ('GOOGL','META'), ('JPM','BAC'),
+                ('AMD','NVDA'), ('XOM','CVX')]
+PAIRS = INDEX_PAIRS + STOCK_PAIRS
+
+# Lookbacks per timeframe (z_window kept as before)
+PAIR_SETTINGS = {
+    ('SPY','QQQ'):   dict(bar_size='5 mins',  lookback=50, z_window=180, max_trades=50),
+    ('VTI','SPY'):   dict(bar_size='5 mins',  lookback=50, z_window=180, max_trades=50),
+
+    ('AAPL','MSFT'): dict(bar_size='15 mins', lookback=50, z_window=200, max_trades=20),
+    ('GOOGL','META'):dict(bar_size='15 mins', lookback=50, z_window=200, max_trades=20),
+    ('AMD','NVDA'):  dict(bar_size='15 mins', lookback=50, z_window=200, max_trades=20),
+
+    ('JPM','BAC'):   dict(bar_size='30 mins', lookback=30, z_window=200, max_trades=20),
+    ('XOM','CVX'):   dict(bar_size='30 mins', lookback=30, z_window=200, max_trades=20),
+}
+
+# History days policy
+HIST_DURATION_DAYS_DEFAULT = 3
+def hist_days_for(bar_size: str) -> int:
+    s = bar_size.strip().lower()
+    try:
+        n = int(s.split()[0])
+    except Exception:
+        return HIST_DURATION_DAYS_DEFAULT
+    if 'min' in s:
+        if n == 1:  return 3
+        if n == 5:  return 10
+        if n == 15: return 20
+        if n == 30: return 25
+    return HIST_DURATION_DAYS_DEFAULT
+
+# Thresholds / filters
+ENTRY_K, EXIT_K, STOP_K = 1.5, 0.5, 2.5
+BETA_MIN_ABS, BETA_MAX_ABS, R2_MIN = 0.05, 2.5, 0.70
+
+# Risk / ops
+NOTIONAL_CAP      = 50_000.0
+DAILY_STOP_LOSS   = -1_000.0
+DAILY_WIN_CAP     = 500.0
+MAX_HOLD_MIN      = 180
+POLL_SEC          = 30
+
+# Per-leg exits / breakeven
+LEG_PROFIT_EXIT = 50.0
+BREAKEVEN_TRIGGER_PER_LEG = 100.0
+
+# RTH window (US/Eastern)
+RTH_START        = dtime(9, 30)
+STOP_NEW_ENTRIES = dtime(14, 0)
+HARD_CUTOFF      = dtime(15, 0)
+RTH_END          = dtime(16, 0)
+
+# Backoff / retries
+BASE_BACKOFF_SEC, MAX_BACKOFF_SEC = 5, 300
+MAX_RETRIES_QUICK, RETRY_BASE_DELAY, RETRY_MAX_DELAY = 3, 1.5, 8.0
+
+# Logs
+LOG_DIR = 'logs'
+os.makedirs(LOG_DIR, exist_ok=True)
+
+# 🔔 Only alert once at hard cutoff
+hard_cutoff_notified = False
+
+# ───────────────────────── helpers ────────────────────────────
+def is_rth_now():
+    now = tz_now()
+    return now.weekday() < 5 and RTH_START <= now.time() <= RTH_END
+
+def log_path(pair):
+    return os.path.join(LOG_DIR, f"{pair[0]}_{pair[1]}_trades.csv")
+
+def ensure_log(pair):
+    if not os.path.exists(log_path(pair)):
+        pd.DataFrame(columns=[
+            'ts','action','position_after','s1_qty','s2_qty',
+            's1_entry','s2_entry','s1_exit','s2_exit','s1_price','s2_price',
+            'beta','intercept','r2','z',
+            'z_median','z_sigma','z_entry_upper','z_entry_lower',
+            'z_exit_upper','z_exit_lower','z_stop_upper','z_stop_lower',
+            'pnl_s1','pnl_s2','pnl_total','hold_minutes'
+        ]).to_csv(log_path(pair), index=False)
+
+def append_log(pair, **kw):
+    ensure_log(pair)
+    pd.DataFrame([kw]).to_csv(log_path(pair), mode='a', header=False, index=False)
+
+def read_today_stats(pair):
+    """Sum realized PnL and trade count for *today in ET* (from logs)."""
+    p = log_path(pair)
+    if not os.path.exists(p):
+        return 0.0, 0
+    df = pd.read_csv(p)
+    if df.empty:
+        return 0.0, 0
+    df['ts'] = pd.to_datetime(df['ts'], utc=True, errors='coerce')
+    df['et_date'] = df['ts'].dt.tz_convert(_ET).dt.date
+    today_et = tz_now().date()
+    td = df[df['et_date'] == today_et]
+    realized = td['pnl_total'].fillna(0).sum()
+    trades = td[td['action'].astype(str).str.startswith('ENTER')].shape[0]
+    return float(realized), int(trades)
+
+def write_daily_excel(et_date: date):
+    """Combine all pair logs for ET date into ONE file and upload to Slack."""
+    rows = []
+    for p in PAIRS:
+        path = log_path(p)
+        if not os.path.exists(path):
+            continue
+        df = pd.read_csv(path)
+        if df.empty:
+            continue
+        df['ts'] = pd.to_datetime(df['ts'], utc=True, errors='coerce')
+        try:
+            df['et_date'] = df['ts'].dt.tz_convert(_ET).dt.date
+        except Exception:
+            df['ts'] = pd.to_datetime(df['ts'], utc=True, errors='coerce')
+            df['et_date'] = df['ts'].dt.tz_convert(_ET).dt.date
+        day = df[df['et_date'] == et_date].copy()
+        if day.empty:
+            continue
+        s1, s2 = p
+        day.insert(0, 'pair', f'{s1}-{s2}')
+        rows.append(day.drop(columns=['et_date']))
+    if not rows:
+        return None
+
+    out = pd.concat(rows, ignore_index=True)
+    out_dir = 'daily_reports'
+    os.makedirs(out_dir, exist_ok=True)
+
+    # Always write a single file name (overwrite each day)
+    if _XLSX_ENGINE:
+        fname = os.path.join(out_dir, "trades.xlsx")
+        try:
+            with pd.ExcelWriter(fname, engine=_XLSX_ENGINE) as xw:
+                out.to_excel(xw, index=False, sheet_name='trades')
+            print(f"Wrote daily report: {fname}", flush=True)
+        except Exception as e:
+            print(f"Excel export failed with engine '{_XLSX_ENGINE}': {e}", flush=True)
+            fname = os.path.join(out_dir, "trades.csv")
+            out.to_csv(fname, index=False)
+            print(f"Wrote daily report (CSV fallback): {fname}", flush=True)
+    else:
+        fname = os.path.join(out_dir, "trades.csv")
+        out.to_csv(fname, index=False)
+        print(f"Wrote daily report (CSV): {fname}", flush=True)
+
+    notify(f"🧾 Wrote daily report: {os.path.basename(fname)}")
+    upload_report_to_slack(fname)
+    return fname
+
+def maybe_write_yesterday_report_on_start():
+    et_now = tz_now()
+    yday = et_now.date() - timedelta(days=1)
+    try:
+        write_daily_excel(yday)
+    except Exception as e:
+        print(f"Write daily report (yesterday) failed: {e}", flush=True)
+
+def reconcile_open_position(pair, st):
+    p = log_path(pair)
+    if not os.path.exists(p):
+        return
+    df = pd.read_csv(p)
+    df = df[df['position_after'] != 0]
+    if df.empty:
+        return
+    last = df.iloc[-1]
+    st.update(entry1=last.get('s1_entry'), entry2=last.get('s2_entry'), beta=last.get('beta'))
+    ts = pd.to_datetime(last.get('ts'))
+    if ts.tzinfo is None:
+        ts = ts.tz_localize(timezone.utc)
+    st['entry_time'] = ts.tz_convert(_ET).to_pydatetime()
+
+def _sleep_with_cap(sec):
+    time.sleep(min(max(sec, .05), 600))
+
+def _quick_retry(fn, tag, *, retries=MAX_RETRIES_QUICK):
+    delay = RETRY_BASE_DELAY
+    for i in range(1, retries+1):
+        try:
+            return fn()
+        except Exception as e:
+            if i == retries:
+                print(f"[{tz_now()}] {tag} failed after {retries}: {e}", flush=True)
+                raise
+            print(f"[{tz_now()}] {tag} err ({i}/{retries}): {e}; retry {delay:.1f}s", flush=True)
+            _sleep_with_cap(delay)
+            delay = min(RETRY_MAX_DELAY, delay*1.8)
+
+# ───────────────────────── Alpaca helpers ─────────────────────────
+def _parse_tf(bar):
+    n, unit = bar.split()
+    return TimeFrame(int(n), TimeFrameUnit.Minute if 'min' in unit else TimeFrameUnit.Hour)
+
+def fetch_hist_alpaca(api, sym, bar, days):
+    def _do():
+        start = datetime.now(timezone.utc) - timedelta(days=days)
+        bars  = api.get_bars(sym, _parse_tf(bar), start=start.isoformat(),
+                             end=datetime.now(timezone.utc).isoformat(),
+                             adjustment='raw', feed=DATA_FEED)
+        df = bars.df.copy() if hasattr(bars, "df") else pd.DataFrame(bars)
+        if df is None or df.empty:
+            return pd.DataFrame(columns=['date','close','volume'])
+        if isinstance(df.index, pd.MultiIndex):
+            try:
+                df = df.xs(sym, level='symbol')
+            except Exception:
+                pass
+        if isinstance(df.index, pd.DatetimeIndex):
+            df = df.reset_index().rename(columns={df.index.name or 'timestamp':'date'})
+        if 'close' not in df.columns and 'c' in df.columns:
+            df = df.rename(columns={'c':'close'})
+        if 'volume' not in df.columns and 'v' in df.columns:
+            df = df.rename(columns={'v':'volume'})
+        keep = [c for c in ['date','close','volume'] if c in df.columns]
+        return df[keep].copy()
+    try:
+        return _quick_retry(_do, f"hist {sym}")
+    except Exception:
+        return pd.DataFrame(columns=['date','close','volume'])
+
+def latest_px_and_quote(api, sym):
+    def _do():
+        last = api.get_latest_trade(sym)
+        last_px = float(getattr(last, 'price', np.nan)) if last is not None else None
+        q = api.get_latest_quote(sym)
+        bid = float(q.bid_price) if q and q.bid_price is not None else None
+        ask = float(q.ask_price) if q and q.ask_price is not None else None
+        return last_px, bid, ask
+    try:
+        return _quick_retry(_do, f"quote {sym}")
+    except Exception:
+        return None, None, None
+
+def _safe_submit(api, **order):
+    try:
+        _quick_retry(lambda: api.submit_order(**order),
+                     f"order {order.get('symbol')} {order.get('side')} {order.get('qty')}")
+        time.sleep(1)
+        return True
+    except Exception as e:
+        print(f"Order error {order.get('symbol')} {order.get('side')} {order.get('qty')}: {e}", flush=True)
+        return False
+
+def place_limit(api, sym, side, qty):
+    if qty == 0:
+        return
+    last, bid, ask = latest_px_and_quote(api, sym)
+    lim = (ask if side.upper() == 'BUY' else bid) or last
+    typ = 'limit' if lim else 'market'
+    return _safe_submit(api,
+                        symbol=sym,
+                        side=side.lower(),
+                        qty=abs(int(qty)),
+                        type=typ,
+                        limit_price=round(lim, 4) if lim else None,
+                        time_in_force='day')
+
+def position_state(api, s1, s2):
+    try:
+        pos = {p.symbol: p for p in api.list_positions()}
+        if s1 in pos:
+            p1 = pos[s1]
+            q1 = int(float(p1.qty)) * (1 if p1.side.lower() == 'long' else -1)
+        else:
+            q1 = 0
+        if s2 in pos:
+            p2 = pos[s2]
+            q2 = int(float(p2.qty)) * (1 if p2.side.lower() == 'long' else -1)
+        else:
+            q2 = 0
+    except Exception:
+        q1 = q2 = 0
+    if q1 > 0 and q2 < 0: return 1, q1, q2
+    if q1 < 0 and q2 > 0: return -1, q1, q2
+    if q1 or q2:         return (1 if q1 >= 0 else -1), q1, q2
+    return 0, q1, q2
+
+# ───────────────────────── Stats & thresholds ───────────────────────────────
+def compute_dynamic_stats(df1, df2, look, zwin):
+    d1 = df1.rename(columns={'close':'c1'})[['date','c1']]
+    d2 = df2.rename(columns={'close':'c2'})[['date','c2']]
+    df = pd.merge(d1, d2, on='date', how='inner').dropna()
+    if len(df) < max(look + 5, zwin + 5):
+        return None
+    win = df.tail(look).copy()
+    model = sm.OLS(win['c1'], sm.add_constant(win['c2'])).fit()
+    beta, inter, r2 = float(model.params['c2']), float(model.params['const']), float(model.rsquared)
+    df['spread'] = df['c1'] - (beta * df['c2'] + inter)
+    mu = df['spread'].rolling(look, min_periods=max(1, look//2)).mean()
+    sd = df['spread'].rolling(look, min_periods=max(1, look//2)).std(ddof=1)
+    df['z'] = (df['spread'] - mu) / sd
+    z = float(df['z'].iloc[-1])
+    zhist = df['z'].dropna().tail(zwin)
+    if len(zhist) < max(30, look//2):
+        return None
+    zmed, zsig = float(zhist.median()), float(zhist.std(ddof=1))
+    if not np.isfinite(zsig) or zsig == 0:
+        return None
+    return dict(
+        df=df,
+        beta=beta, intercept=inter, r2=r2, z=z,
+        z_median=zmed, z_sigma=zsig,
+        entry_upper=zmed + ENTRY_K*zsig, entry_lower=zmed - ENTRY_K*zsig,
+        exit_upper =zmed + EXIT_K*zsig,  exit_lower =zmed - EXIT_K*zsig,
+        stop_upper =zmed + STOP_K*zsig,  stop_lower =zmed - STOP_K*zsig
+    )
+
+# ───────────────────────── Sizing ───────────────────────────────────────────
+def size_for_notional_cap(px1, px2, beta, notional_cap):
+    """
+    Size legs so that |px1*q1| + |px2*q2| <= notional_cap.
+    Start from beta-neutral-ish sizing and scale down if needed.
+    """
+    half = max(1.0, notional_cap / 2.0)
+    q1 = max(1, int(half / max(px1, 1e-6)))
+    beta_eff = abs(beta) if np.isfinite(beta) and abs(beta) > 1e-6 else 1.0
+    q2 = max(1, int(beta_eff * q1 * (px1 / max(px2, 1e-6))))
+    notion = px1 * q1 + px2 * q2
+    if notion <= notional_cap:
+        return q1, q2
+    # scale down proportionally
+    scale = notional_cap / max(notion, 1e-6)
+    q1s = max(1, int(q1 * scale))
+    q2s = max(1, int(q2 * scale))
+    # Re-check
+    if px1*q1s + px2*q2s <= notional_cap:
+        return q1s, q2s
+    # last resort reduce the larger leg
+    while (px1*q1s + px2*q2s) > notional_cap and (q1s > 1 or q2s > 1):
+        if px1*q1s >= px2*q2s and q1s > 1:
+            q1s -= 1
+        elif q2s > 1:
+            q2s -= 1
+        else:
+            break
+    return max(1,q1s), max(1,q2s)
+
+# ───────────────────────── Liquidation helper ───────────────────────────────
+def force_liquidate_all(api):
+    """SDK-version-safe liquidation: cancel orders first, then close positions (no kwargs)."""
+    try:
+        _quick_retry(api.cancel_all_orders, "cancel_all_orders")
+    except Exception as e:
+        print(f"cancel_all_orders error: {e}", flush=True)
+    try:
+        _quick_retry(api.close_all_positions, "close_all_positions")
+    except TypeError:
+        try:
+            _quick_retry(api.close_all_positions, "close_all_positions")
+        except Exception as e:
+            print(f"close_all_positions error: {e}", flush=True)
+    except Exception as e:
+        print(f"close_all_positions error: {e}", flush=True)
+
+# ───────────────────────── Trade lifecycle ──────────────────────────────────
+def exit_pair(api, pair, st, px1, px2, z, beta, inter, r2, reason, meta):
+    s1, s2 = pair
+    pos, q1, q2 = st['pos'], st['q1'], st['q2']
+    if q1: place_limit(api, s1, 'BUY' if q1 < 0 else 'SELL', abs(q1))
+    if q2: place_limit(api, s2, 'BUY' if q2 < 0 else 'SELL', abs(q2))
+    pnl1, pnl2 = (px1 - st['entry1']) * q1, (px2 - st['entry2']) * q2
+    append_log(pair,
+        ts=datetime.now(timezone.utc).isoformat(),
+        action=f"EXIT_{'SHORT' if pos == -1 else 'LONG'}_{reason}",
+        position_after=0,
+        s1_qty=0, s2_qty=0,
+        s1_entry=st['entry1'], s2_entry=st['entry2'],
+        s1_exit=px1, s2_exit=px2,
+        s1_price=px1, s2_price=px2,
+        beta=beta, intercept=inter, r2=r2, z=z,
+        z_median=meta.get('z_median', 0.0), z_sigma=meta.get('z_sigma', 1.0),
+        z_entry_upper=meta.get('entry_upper', 0.0), z_entry_lower=meta.get('entry_lower', 0.0),
+        z_exit_upper=meta.get('exit_upper', 0.0),   z_exit_lower=meta.get('exit_lower', 0.0),
+        z_stop_upper=meta.get('stop_upper', 0.0),   z_stop_lower=meta.get('stop_lower', 0.0),
+        pnl_s1=pnl1, pnl_s2=pnl2, pnl_total=pnl1+pnl2,
+        hold_minutes=(tz_now()-st['entry_time']).total_seconds()/60 if st['entry_time'] else 0
+    )
+    notify(f"🔔 EXIT {s1}-{s2} ({reason}) · pnl={pnl1+pnl2:.2f}")
+    st.update(pos=0, q1=0, q2=0, entry1=None, entry2=None, entry_time=None, breakeven=False)
+
+def connect_broker():
+    api = REST(API_KEY, API_SECRET, base_url=BASE_URL)
+    st = api.get_account().status
+    print(f"[{tz_now()}] Connected to Alpaca ({st})", flush=True)
+    notify(f"✅ Connected to Alpaca ({st})")
+    return api
+
+# ───────────────────────── shutdown signals ────────────────────────────────
+SHOULD_STOP = False
+def _sig(*_):
+    global SHOULD_STOP
+    SHOULD_STOP = True
+    notify("⚠️ SIGTERM / SIGINT received, shutting down…")
+signal.signal(signal.SIGTERM, _sig)
+signal.signal(signal.SIGINT, _sig)
+
+# ───────────────────────── Main loop ───────────────────────────────────────
+def run():
+    notify("🚀 StatArb main loop starting")
+    backoff = BASE_BACKOFF_SEC
+    last_warmup_print = 0.0
+    maybe_write_yesterday_report_on_start()
+
+    while True:
+        if SHOULD_STOP:
+            break
+        try:
+            api = _quick_retry(connect_broker, "connect")
+            states = {}
+            for p in PAIRS:
+                ensure_log(p)
+                pos, q1, q2 = position_state(api, *p)
+                states[p] = dict(pos=pos, q1=q1, q2=q2,
+                                 entry1=None, entry2=None, entry_time=None,
+                                 beta=None, breakeven=False)
+                if pos:
+                    reconcile_open_position(p, states[p])
+
+            print("=== StatArb trader live (warm-up outside RTH enabled) ===", flush=True)
+            backoff = BASE_BACKOFF_SEC
+            wrote_today_report = False  # only write once per day
+
+            while True:
+                if SHOULD_STOP:
+                    return
+                now = tz_now()
+                et_date = now.date()
+
+                # ---------------- HARD CUT-OFF: force liquidate at 15:00 ET ----------------
+                if now.weekday() < 5 and now.time() >= HARD_CUTOFF:
+                    global hard_cutoff_notified
+                    if not hard_cutoff_notified:
+                        notify("Force liquidating all positions: hard cutoff 15:00 ET")
+                        hard_cutoff_notified = True
+
+                    for p, st in list(states.items()):
+                        if st['pos'] == 0:
+                            continue
+                        sett = PAIR_SETTINGS[p]
+                        days = hist_days_for(sett['bar_size'])
+                        df1 = fetch_hist_alpaca(api, p[0], sett['bar_size'], days)
+                        df2 = fetch_hist_alpaca(api, p[1], sett['bar_size'], days)
+                        stats = compute_dynamic_stats(df1, df2, sett['lookback'], sett['z_window'])
+                        px1, _, _ = latest_px_and_quote(api, p[0])
+                        px2, _, _ = latest_px_and_quote(api, p[1])
+                        if px1 is None and not df1.empty: px1 = float(df1['close'].iloc[-1])
+                        if px2 is None and not df2.empty: px2 = float(df2['close'].iloc[-1])
+                        if px1 is None or px2 is None:
+                            continue
+                        meta = stats or {}
+                        exit_pair(api, p, st, px1, px2,
+                                  meta.get('z', 0.0),
+                                  meta.get('beta', 0.0),
+                                  meta.get('intercept', 0.0),
+                                  meta.get('r2', 0.0),
+                                  'HARD_CUTOFF', meta)
+                    # final sweep
+                    try:
+                        force_liquidate_all(api)
+                    except Exception as e:
+                        print(f"Force liquidation sweep failed: {e}", flush=True)
+                    # write today's report once
+                    if not wrote_today_report:
+                        try:
+                            write_daily_excel(et_date)
+                            wrote_today_report = True
+                        except Exception as e:
+                            print(f"Write daily report (today) failed: {e}", flush=True)
+                    time.sleep(POLL_SEC)
+                    continue
+                # ---------------------------------------------------------------------------
+
+                # ---------------- EOD exits (safety at 16:00) ----------------
+                if now.weekday() < 5 and now.time() >= RTH_END:
+                    for p, st in states.items():
+                        if st['pos'] == 0:
+                            continue
+                        sett = PAIR_SETTINGS[p]
+                        days = hist_days_for(sett['bar_size'])
+                        df1 = fetch_hist_alpaca(api, p[0], sett['bar_size'], days)
+                        df2 = fetch_hist_alpaca(api, p[1], sett['bar_size'], days)
+                        stats = compute_dynamic_stats(df1, df2, sett['lookback'], sett['z_window'])
+                        px1, _, _ = latest_px_and_quote(api, p[0])
+                        px2, _, _ = latest_px_and_quote(api, p[1])
+                        if px1 is None and not df1.empty: px1 = float(df1['close'].iloc[-1])
+                        if px2 is None and not df2.empty: px2 = float(df2['close'].iloc[-1])
+                        if px1 is None or px2 is None:
+                            continue
+                        meta = stats or {}
+                        exit_pair(api, p, st, px1, px2,
+                                  meta.get('z', 0.0),
+                                  meta.get('beta', 0.0),
+                                  meta.get('intercept', 0.0),
+                                  meta.get('r2', 0.0),
+                                  'EOD', meta)
+                    try:
+                        force_liquidate_all(api)
+                    except Exception as e:
+                        print(f"Force liquidation sweep (EOD) failed: {e}", flush=True)
+                    if not wrote_today_report:
+                        try:
+                            write_daily_excel(et_date)
+                            wrote_today_report = True
+                        except Exception as e:
+                            print(f"Write daily report (today) failed: {e}", flush=True)
+                    time.sleep(POLL_SEC)
+                    continue
+                # -------------------------------------------------------------
+
+                # ------------- Warm-up (outside RTH) --------------
+                if not is_rth_now():
+                    if time.time() - last_warmup_print >= POLL_SEC:
+                        for p, st in states.items():
+                            sett = PAIR_SETTINGS[p]
+                            days = hist_days_for(sett['bar_size'])
+                            df1 = fetch_hist_alpaca(api, p[0], sett['bar_size'], days)
+                            df2 = fetch_hist_alpaca(api, p[1], sett['bar_size'], days)
+                            if df1.empty or df2.empty:
+                                continue
+                            stats = compute_dynamic_stats(df1, df2, sett['lookback'], sett['z_window'])
+                            if not stats:
+                                continue
+                            z, beta, r2 = stats['z'], stats['beta'], stats['r2']
+                            print(f"{tz_now():%Y-%m-%d %H:%M:%S} | WARM-UP {p[0]}-{p[1]} | "
+                                  f"z={z:.2f} β={beta:.4f} R²={r2:.3f} pos={st['pos']}", flush=True)
+                        last_warmup_print = time.time()
+                    time.sleep(POLL_SEC)
+                    continue
+                # ---------------------------------------------------
+
+                # ----- compute total daily pnl (realized + unrealized)
+                total_realized = 0.0
+                for p in PAIRS:
+                    r, _ = read_today_stats(p)
+                    total_realized += r
+                try:
+                    pos_map = {p.symbol: p for p in api.list_positions()}
+                except Exception:
+                    pos_map = {}
+                total_unreal = 0.0
+                for st in states.values():
+                    if st['pos'] == 0:
+                        continue
+                    s1, s2 = None, None
+                    for pair, st2 in states.items():
+                        if st2 is st:
+                            s1, s2 = pair
+                            break
+                    if not s1:
+                        continue
+                    p1 = pos_map.get(s1)
+                    p2 = pos_map.get(s2)
+                    if p1:
+                        total_unreal += float(p1.unrealized_pl)
+                    if p2:
+                        total_unreal += float(p2.unrealized_pl)
+                daily_total_pnl = total_realized + total_unreal
+                daily_cap_hit = daily_total_pnl >= DAILY_WIN_CAP
+
+                if daily_cap_hit:
+                    for st in states.values():
+                        if st['pos'] != 0:
+                            st['breakeven'] = True
+
+                # ---------------- per-pair during RTH --------------
+                for p, st in states.items():
+                    sett = PAIR_SETTINGS[p]
+                    days = hist_days_for(sett['bar_size'])
+
+                    realized, trades = read_today_stats(p)
+                    if realized <= DAILY_STOP_LOSS or trades >= sett['max_trades']:
+                        continue
+
+                    df1 = fetch_hist_alpaca(api, p[0], sett['bar_size'], days)
+                    df2 = fetch_hist_alpaca(api, p[1], sett['bar_size'], days)
+                    if df1.empty or df2.empty:
+                        continue
+
+                    stats = compute_dynamic_stats(df1, df2, sett['lookback'], sett['z_window'])
+                    if not stats:
+                        continue
+
+                    z, beta, r2 = stats['z'], stats['beta'], stats['r2']
+                    if not np.isfinite(beta) or not (BETA_MIN_ABS <= abs(beta) <= BETA_MAX_ABS) or r2 < R2_MIN:
+                        continue
+
+                    px1, px2 = float(stats['df']['c1'].iloc[-1]), float(stats['df']['c2'].iloc[-1])
+                    pos = st['pos']
+
+                    print(f"{tz_now():%Y-%m-%d %H:%M:%S} | {p[0]}-{p[1]} | z={z:.2f} "
+                          f"(med={stats['z_median']:.2f},σ={stats['z_sigma']:.2f}) "
+                          f"β={beta:.4f} R²={r2:.3f} pos={pos}", flush=True)
+
+                    # --- per-leg profit exit & breakeven management
+                    if pos != 0:
+                        q1, q2 = st['q1'], st['q2']
+                        pnl1 = (px1 - st['entry1']) * q1
+                        pnl2 = (px2 - st['entry2']) * q2
+
+                        if pnl1 >= LEG_PROFIT_EXIT or pnl2 >= LEG_PROFIT_EXIT:
+                            exit_pair(api, p, st, px1, px2, z, beta, stats['intercept'], r2, 'LEG_PROFIT', stats)
+                            continue
+
+                        if (pnl1 >= BREAKEVEN_TRIGGER_PER_LEG and pnl2 >= BREAKEVEN_TRIGGER_PER_LEG):
+                            if not st.get('breakeven', False):
+                                st['breakeven'] = True
+                                notify(f"🟰 Breakeven armed for {p[0]}-{p[1]}")
+
+                        if st.get('breakeven', False):
+                            breakeven_hit = False
+                            if q1 > 0 and px1 <= st['entry1']: breakeven_hit = True
+                            if q1 < 0 and px1 >= st['entry1']: breakeven_hit = True
+                            if q2 > 0 and px2 <= st['entry2']: breakeven_hit = True
+                            if q2 < 0 and px2 >= st['entry2']: breakeven_hit = True
+                            if breakeven_hit:
+                                exit_pair(api, p, st, px1, px2, z, beta, stats['intercept'], r2, 'BREAKEVEN', stats)
+                                continue
+
+                    # --- time stop
+                    if pos and st['entry_time'] and (tz_now() - st['entry_time']).total_seconds()/60 >= MAX_HOLD_MIN:
+                        exit_pair(api, p, st, px1, px2, z, beta, stats['intercept'], r2, 'TIME', stats)
+                        continue
+
+                    # --- exit on reversion / stop
+                    if pos:
+                        if stats['exit_lower'] <= z <= stats['exit_upper'] or z >= stats['stop_upper'] or z <= stats['stop_lower']:
+                            exit_pair(api, p, st, px1, px2, z, beta, stats['intercept'], r2,
+                                      'Z' if stats['exit_lower'] <= z <= stats['exit_upper'] else 'STOP', stats)
+                        continue
+
+                    # --- block new entries after 14:00 ET or if daily win cap hit
+                    if now.time() >= STOP_NEW_ENTRIES or daily_cap_hit:
+                        continue
+
+                    # --- “don’t catch knife/rocket” guard
+                    dfz = stats['df']['z'].dropna()
+                    z_ok = True
+                    if len(dfz) >= 3:
+                        z_last3 = dfz.iloc[-3:].values
+                        slope3 = z_last3[-1] - z_last3[0]
+                        if z <= stats['entry_lower'] and slope3 <= 0:
+                            z_ok = False
+                        if z >= stats['entry_upper'] and slope3 >= 0:
+                            z_ok = False
+                    if not z_ok:
+                        continue
+
+                    # --- entries (size by notional cap)
+                    q1_raw, q2_raw = size_for_notional_cap(px1, px2, beta, NOTIONAL_CAP)
+
+                    if z >= stats['entry_upper']:
+                        side1, side2 = ('SELL', 'BUY') if beta > 0 else ('SELL', 'SELL')
+                        ok1 = place_limit(api, p[0], side1, q1_raw)
+                        if ok1:
+                            time.sleep(0.8)  # stagger to reduce wash-trade flag
+                        ok2 = place_limit(api, p[1], side2, q2_raw)
+                        if ok1 and ok2:
+                            st.update(pos=-1,
+                                      q1=-q1_raw,
+                                      q2=(q2_raw if beta > 0 else -q2_raw),
+                                      entry1=px1, entry2=px2,
+                                      entry_time=tz_now(),
+                                      beta=beta,
+                                      breakeven=False)
+                            append_log(p,
+                                ts=datetime.now(timezone.utc).isoformat(),
+                                action='ENTER_SHORT', position_after=-1,
+                                s1_qty=st['q1'], s2_qty=st['q2'],
+                                s1_entry=px1, s2_entry=px2,
+                                s1_exit=None, s2_exit=None,
+                                s1_price=px1, s2_price=px2,
+                                beta=beta, intercept=stats['intercept'], r2=r2, z=z,
+                                z_median=stats['z_median'], z_sigma=stats['z_sigma'],
+                                z_entry_upper=stats['entry_upper'], z_entry_lower=stats['entry_lower'],
+                                z_exit_upper=stats['exit_upper'],   z_exit_lower=stats['exit_lower'],
+                                z_stop_upper=stats['stop_upper'],   z_stop_lower=stats['stop_lower'],
+                                pnl_s1=0, pnl_s2=0, pnl_total=0, hold_minutes=0
+                            )
+                            notify(f"🔔 ENTER SHORT {p[0]}-{p[1]} · z={z:.2f}")
+
+                    elif z <= stats['entry_lower']:
+                        side1, side2 = ('BUY', 'SELL') if beta > 0 else ('BUY', 'BUY')
+                        ok1 = place_limit(api, p[0], side1, q1_raw)
+                        if ok1:
+                            time.sleep(0.8)  # stagger to reduce wash-trade flag
+                        ok2 = place_limit(api, p[1], side2, q2_raw)
+                        if ok1 and ok2:
+                            st.update(pos=1,
+                                      q1=q1_raw,
+                                      q2=(-q2_raw if beta > 0 else q2_raw),
+                                      entry1=px1, entry2=px2,
+                                      entry_time=tz_now(),
+                                      beta=beta,
+                                      breakeven=False)
+                            append_log(p,
+                                ts=datetime.now(timezone.utc).isoformat(),
+                                action='ENTER_LONG', position_after=1,
+                                s1_qty=st['q1'], s2_qty=st['q2'],
+                                s1_entry=px1, s2_entry=px2,
+                                s1_exit=None, s2_exit=None,
+                                s1_price=px1, s2_price=px2,
+                                beta=beta, intercept=stats['intercept'], r2=r2, z=z,
+                                z_median=stats['z_median'], z_sigma=stats['z_sigma'],
+                                z_entry_upper=stats['entry_upper'], z_entry_lower=stats['entry_lower'],
+                                z_exit_upper=stats['exit_upper'],   z_exit_lower=stats['exit_lower'],
+                                z_stop_upper=stats['stop_upper'],   z_stop_lower=stats['stop_lower'],
+                                pnl_s1=0, pnl_s2=0, pnl_total=0, hold_minutes=0
+                            )
+                            notify(f"🔔 ENTER LONG {p[0]}-{p[1]} · z={z:.2f}")
+
+                time.sleep(POLL_SEC)
+
+        except (ConnectionRefusedError, ConnectionResetError, OSError, asyncio.TimeoutError, APIError) as e:
+            alert(f"⚠️ Conn/API error: {e} – retry {backoff}s")
+            print(f"[{tz_now()}] Conn/API error: {e}. Retry {backoff}s", flush=True)
+            _sleep_with_cap(backoff)
+            backoff = min(MAX_BACKOFF_SEC, backoff*2)
+            continue
+        except KeyboardInterrupt:
+            notify("⏹️ StatArb interrupted by user")
+            break
+        except Exception as e:
+            alert(f"❌ Unexpected error: {e} – restart in {backoff}s")
+            print(f"[{tz_now()}] Unexpected error: {e}. Restart {backoff}s", flush=True)
+            _sleep_with_cap(backoff)
+            backoff = min(MAX_BACKOFF_SEC, backoff*2)
+            continue
+
+if __name__ == "__main__":
+    run()
